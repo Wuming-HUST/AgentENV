@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use ring::digest::{digest, SHA256};
 use serde::Deserialize;
+use std::collections::HashSet;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,7 +15,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
-use tokio::sync::Semaphore;
+use tokio::sync::{Mutex, Semaphore};
+use uuid::Uuid;
 
 const BLOCK: u64 = 65536;
 const MAX_INDEX: u64 = 32 << 20;
@@ -24,13 +26,14 @@ const DEADLINE: Duration = Duration::from_millis(250);
 struct Index {
     version: u32,
     generation: String,
-    snapshot: String,
     repository: PathBuf,
     entries: Vec<Entry>,
 }
 
 #[derive(Deserialize)]
 struct Entry {
+    token: String,
+    snapshots: HashSet<Uuid>,
     role: SnapshotRole,
     digest: String,
     size: u64,
@@ -43,18 +46,25 @@ struct Layer {
     path: PathBuf,
     size: u64,
     blocks: Vec<[u8; 32]>,
-    slot: u32,
+    token: [u8; 16],
+    snapshots: HashSet<Uuid>,
+}
+
+// The reader replaces index.json atomically. Existing opens retain immutable
+// object tokens, so adding a child never invalidates the parent's reads.
+struct Catalog {
+    stamp: (u64, u64, i64, i64),
+    layers: Vec<Arc<Layer>>,
 }
 
 pub(crate) struct Pool {
-    snapshot: String,
-    layers: Vec<Arc<Layer>>,
+    dir: PathBuf,
     client: Arc<Client>,
+    cached: Mutex<Option<Arc<Catalog>>>,
 }
 
 struct Client {
     socket: PathBuf,
-    generation: [u8; 16],
     permits: Semaphore,
 }
 
@@ -65,18 +75,20 @@ fn decode<const N: usize>(value: &str) -> Result<[u8; N]> {
 }
 
 impl Pool {
-    pub(crate) async fn load(dir: Option<&Path>) -> Option<Self> {
-        let dir = dir?;
-        match Self::open(dir).await {
-            Ok(pool) => Some(pool),
-            Err(error) => {
-                tracing::warn!(%error, "UB pool unavailable, keeping original lower path");
-                None
-            }
+    pub(crate) fn new(dir: &Path) -> Self {
+        Self {
+            dir: dir.to_owned(),
+            client: Arc::new(Client {
+                socket: dir.join("read.sock"),
+                permits: Semaphore::new(32),
+            }),
+            cached: Mutex::new(None),
         }
     }
 
-    async fn open(dir: &Path) -> Result<Self> {
+    async fn catalog(&self) -> Result<Arc<Catalog>> {
+        let dir = &self.dir;
+        let mut cached = self.cached.lock().await;
         ensure!(dir.is_absolute(), "relative UB pool directory");
         let metadata = tokio::fs::symlink_metadata(dir).await?;
         ensure!(
@@ -95,18 +107,27 @@ impl Pool {
             meta.is_file() && meta.uid() == metadata.uid() && meta.mode() & 0o077 == 0,
             "untrusted UB index"
         );
+        let stamp = (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec());
+        if let Some(catalog) = cached.as_ref().filter(|c| c.stamp == stamp) {
+            return Ok(catalog.clone());
+        }
         let mut data = Vec::new();
         file.take(MAX_INDEX + 1).read_to_end(&mut data).await?;
         ensure!(data.len() as u64 <= MAX_INDEX, "UB index too large");
         let index: Index = serde_json::from_slice(&data)?;
         ensure!(
-            index.version == 1 && index.repository.is_absolute(),
+            index.version == 2 && index.repository.is_absolute(),
             "invalid UB index"
         );
-        uuid::Uuid::parse_str(&index.snapshot)?;
-        ensure!(!index.entries.is_empty(), "empty UB index");
+        decode::<16>(&index.generation)?;
+        let mut tokens = HashSet::new();
         let mut layers = Vec::new();
-        for (slot, entry) in index.entries.into_iter().enumerate() {
+        for entry in index.entries {
+            let token = decode(&entry.token)?;
+            ensure!(
+                tokens.insert(token) && !entry.snapshots.is_empty(),
+                "invalid pool membership"
+            );
             let hash = entry
                 .digest
                 .strip_prefix("sha256:")
@@ -130,18 +151,13 @@ impl Pool {
                     .iter()
                     .map(|s| decode(s))
                     .collect::<Result<_>>()?,
-                slot: slot.try_into()?,
+                token,
+                snapshots: entry.snapshots,
             }));
         }
-        Ok(Self {
-            snapshot: index.snapshot,
-            layers,
-            client: Arc::new(Client {
-                socket: dir.join("read.sock"),
-                generation: decode(&index.generation)?,
-                permits: Semaphore::new(32),
-            }),
-        })
+        let catalog = Arc::new(Catalog { stamp, layers });
+        *cached = Some(catalog.clone());
+        Ok(catalog)
     }
 
     pub(crate) async fn wrap(
@@ -153,15 +169,25 @@ impl Pool {
         let Some(origin) = &cfg.snapshot_origin else {
             return original;
         };
-        if origin.snapshot != self.snapshot || cfg.file.is_empty() || !cfg.repo_blob_url.is_empty()
-        {
+        if cfg.file.is_empty() || !cfg.repo_blob_url.is_empty() {
             return original;
         }
-        let Some(layer) = self
-            .layers
-            .iter()
-            .find(|l| l.role == origin.role && l.digest == cfg.digest && l.size == cfg.size)
-        else {
+        let Ok(snapshot) = Uuid::parse_str(&origin.snapshot) else {
+            return original;
+        };
+        let catalog = match self.catalog().await {
+            Ok(catalog) => catalog,
+            Err(error) => {
+                tracing::warn!(%error, "UB pool unavailable, keeping original lower path");
+                return original;
+            }
+        };
+        let Some(layer) = catalog.layers.iter().find(|l| {
+            l.snapshots.contains(&snapshot)
+                && l.role == origin.role
+                && l.digest == cfg.digest
+                && l.size == cfg.size
+        }) else {
             return original;
         };
         if original.size().await.ok() != Some(layer.size)
@@ -170,6 +196,7 @@ impl Pool {
             return original;
         }
         Arc::new(PoolLower {
+            snapshot,
             client: self.client.clone(),
             layer: layer.clone(),
             original,
@@ -179,6 +206,7 @@ impl Pool {
 }
 
 struct PoolLower {
+    snapshot: Uuid,
     client: Arc<Client>,
     layer: Arc<Layer>,
     original: Arc<dyn VirtualFile>,
@@ -186,13 +214,13 @@ struct PoolLower {
 }
 
 impl PoolLower {
-    // One connection per block. Slot numbers never survive a generation change.
+    // Bind each block to both the allocation and the authorized snapshot.
     async fn fetch(&self, block: u64, len: usize) -> Result<Bytes> {
         let mut stream = UnixStream::connect(&self.client.socket).await?;
-        let mut request = [0u8; 24];
-        request[..16].copy_from_slice(&self.client.generation);
-        request[16..20].copy_from_slice(&self.layer.slot.to_be_bytes());
-        request[20..].copy_from_slice(&u32::try_from(block)?.to_be_bytes());
+        let mut request = [0u8; 36];
+        request[..16].copy_from_slice(&self.layer.token);
+        request[16..32].copy_from_slice(self.snapshot.as_bytes());
+        request[32..].copy_from_slice(&u32::try_from(block)?.to_be_bytes());
         stream.write_all(&request).await?;
         let mut bytes = vec![0; len];
         stream.read_exact(&mut bytes).await?;
@@ -249,7 +277,7 @@ impl VirtualFile for PoolLower {
                 if !self.failed.swap(true, Ordering::Relaxed) {
                     tracing::warn!(
                         role = self.role(),
-                        slot = self.layer.slot,
+                        snapshot = %self.snapshot,
                         "UB pool read failed, using verified original until reopen"
                     );
                 }
@@ -312,6 +340,7 @@ mod tests {
         let socket = dir.path().join("read.sock");
         let listener = UnixListener::bind(&socket)?;
         let lower = PoolLower {
+            snapshot: Uuid::from_bytes([2; 16]),
             layer: Arc::new(Layer {
                 role: SnapshotRole::Memory,
                 path: path.clone(),
@@ -321,11 +350,11 @@ mod tests {
                     .chunks(BLOCK as usize)
                     .map(|b| digest(&SHA256, b).as_ref().try_into().unwrap())
                     .collect(),
-                slot: 1,
+                token: [1; 16],
+                snapshots: HashSet::new(),
             }),
             client: Arc::new(Client {
                 socket,
-                generation: [1; 16],
                 permits: Semaphore::new(1),
             }),
             original: Arc::new(LocalFile::open_ro(&path)?),
@@ -341,11 +370,11 @@ mod tests {
 
     async fn reply(listener: &UnixListener, block: u32, data: &[u8]) -> Result<()> {
         let (mut conn, _) = listener.accept().await?;
-        let mut header = [0; 24];
+        let mut header = [0; 36];
         conn.read_exact(&mut header).await?;
         assert_eq!(header[..16], [1; 16]);
-        assert_eq!(header[16..20], 1u32.to_be_bytes());
-        assert_eq!(header[20..], block.to_be_bytes());
+        assert_eq!(header[16..32], [2; 16]);
+        assert_eq!(header[32..], block.to_be_bytes());
         conn.write_all(data).await?;
         Ok(())
     }
@@ -356,11 +385,11 @@ mod tests {
         let dir = tempfile::tempdir()?;
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
         let path = dir.path().join("index.json");
-        assert!(Pool::load(None).await.is_none());
-        assert!(Pool::load(Some(dir.path())).await.is_none());
+        let pool = Pool::new(dir.path());
+        assert!(pool.catalog().await.is_err());
         std::fs::write(&path, b"{}")?;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-        assert!(Pool::load(Some(dir.path())).await.is_none());
+        assert!(pool.catalog().await.is_err());
         Ok(())
     }
 

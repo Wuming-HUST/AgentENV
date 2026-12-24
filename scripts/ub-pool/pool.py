@@ -1,215 +1,181 @@
 #!/usr/bin/env python3
-"""One immutable snapshot generation. Run as the node service account."""
+"""Control or read a multi-snapshot, single-trust-domain UB pool."""
 import argparse
 import contextlib
-import ctypes as ct
-import fcntl
 import hashlib
 import json
-import mmap
 import os
 from pathlib import Path
-import re
 import signal
 import socket
 import struct
+import subprocess
 import sys
-import tempfile
+import time
+import threading
 import uuid
 
-BLOCK = 65536
-MIB = 1 << 20
-MAX_INDEX = 32 * MIB
-REQUEST = struct.Struct("!16sII")
+from pool_store import (Backend, BLOCK, MIB, Store, atomic_write, flush_dir,
+                        load_index, lock, private_dir, reconcile, require, summary, token_of)
+
+REQUEST = struct.Struct("!16s16sI")  # allocation, snapshot UUID, block number
+ERRORS = (OSError, ValueError, TypeError, KeyError, RuntimeError, subprocess.SubprocessError)
 
 
-def require(ok, reason):
-    if not ok:
-        raise ValueError(reason)
+def snapshot_id(value):
+    return str(uuid.UUID(value))
 
 
-def private_dir(path):
-    path.mkdir(mode=0o700, exist_ok=True)
-    st = path.lstat()
-    require(path.is_dir() and not path.is_symlink() and st.st_uid == os.geteuid()
-            and not st.st_mode & 0o077, "use a private directory owned by this user")
-    return path.resolve()
+def emit(value):
+    print(json.dumps(value, sort_keys=True), flush=True)
 
 
-def atomic_write(path, data):
-    require(len(data) <= MAX_INDEX, "index too large")
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
-        tmp = Path(f.name)
-        try:
-            f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
-            os.replace(tmp, path)
-        finally:
-            tmp.unlink(missing_ok=True)
+def catalog(args, repo):
+    """Read committed snapshots through AgentENV's POSIX catalog."""
+    result = subprocess.run([str(args.server.resolve(strict=True)), "snapshot", "ub-catalog",
+                             "--config", str(args.config.resolve(strict=True))],
+                            check=True, stdout=subprocess.PIPE, timeout=60)
+    cat = json.loads(result.stdout)
+    require(cat["version"] == 1 and cat["repository"] == str(repo)
+            and isinstance(cat["snapshots"], list), "wrong snapshot catalog or repository")
+    active = {snapshot_id(s) for s in cat["snapshots"]}
+    if args.allowlist:
+        allow = {snapshot_id(s.strip()) for s in args.allowlist.read_text().splitlines() if s.strip()}
+        active &= allow
+    return active
 
 
-class Segment:
-    """One SDK allocation and one whole-object mapping per process."""
-
-    def __init__(self, state, index, bridge):
-        generation = uuid.UUID(hex=index["generation"])
-        require(generation.hex == index["generation"], "invalid generation")
-        self.name = ("aenv_" + generation.hex).encode()
-        self.size = index["allocated"]
-        require(0 < self.size <= (1 << 40) and self.size % (4 * MIB) == 0, "invalid allocation")
-        self.file = state / self.name.decode()
-        self.lib = None
-        if index["backend"] == "ub":
-            require(bridge and bridge.is_absolute(), "--bridge must name an absolute SDK bridge path")
-            self.lib = ct.CDLL(str(bridge))
-            self.lib.pool_init.argtypes = []
-            self.lib.pool_allocate.argtypes = [ct.c_char_p, ct.c_size_t, ct.c_char_p]
-            self.lib.pool_map.argtypes = [ct.c_char_p, ct.c_size_t, ct.c_int, ct.POINTER(ct.c_void_p)]
-            self.lib.pool_unmap.argtypes = [ct.c_char_p, ct.c_size_t, ct.c_void_p]
-            self.lib.pool_free.argtypes = [ct.c_char_p]
-            self.lib.pool_finish.argtypes = []
-            self.call("pool_init")
+def update(args, state):
+    path = state / "index.json"
+    pending = state / "pending.json"
+    if args.cmd == "reconcile":
+        with lock(state / "readers.lock"):
+            reconcile(state, args.operation, args.bridge)
+        emit(dict(reconciled=args.operation))
+        return
+    if pending.exists():
+        if args.cmd == "status":
+            emit(dict(pending=json.loads(pending.read_bytes()), writes_fenced=True))
+            return
+        raise ValueError("check pending.json before further writes")
+    if args.cmd in ("publish", "sync"):
+        repo = args.repository.resolve(strict=True)
+        require(args.budget_mib > 0, "positive budget required")
+        settings = dict(backend=args.backend, provider=args.provider, repository=str(repo),
+                        role=args.role, mode=args.cmd)
+        if path.exists():
+            index, _ = load_index(path)
+            require(all(index[k] == v for k, v in settings.items()),
+                    "backend, provider, repository, role and control mode are fixed per pool")
         else:
-            require(index["backend"] == "file", "unknown backend")
+            index = dict(version=2, generation=uuid.uuid4().hex, entries=[], retired=[], **settings)
+    else:
+        index, _ = load_index(path)
 
-    def call(self, fn, *args):
-        rc = getattr(self.lib, fn)(*args)
-        if rc:
-            raise RuntimeError(f"{fn} failed ({rc}) for {self.name.decode()}")
+    if args.cmd == "status":
+        emit(dict(summary(index), objects=[dict(role=e["role"], digest=e["digest"], token=e["token"],
+                  refs=len(e["snapshots"]), snapshots=e["snapshots"]) for e in index["entries"]]))
+        return
+
+    rejected = []
+    with contextlib.closing(Backend(state, index, args.bridge)) as backend:
+        if args.cmd == "audit":
+            require(index["entries"], "no published allocations")
+            emit(dict(summary(index), node=socket.gethostname(),
+                      exports=[backend.audit(e) for e in index["entries"]]))
+            return
+        store = Store(state, index, backend)
+        if args.cmd == "destroy":
+            require(args.drained_generation == index["generation"], "generation mismatch")
+            with lock(state / "readers.lock"):
+                store.retire(set(summary(index)["snapshots"]))
+                store.collect()
+                require(not index["retired"], "mapping pins remain, check provider and retry gc")
+                path.unlink()
+                flush_dir(state)
+            emit({"destroyed": args.drained_generation})
+            return
+        if args.cmd == "publish":
+            store.publish(args.snapshot, args.budget_mib * MIB, args.role)
+        elif args.cmd == "sync":
+            active = catalog(args, repo)
+            current = set(summary(index)["snapshots"])
+            # Admit independently. One oversized, missing or ineligible
+            # snapshot must not block revocation or other snapshots.
+            store.collect()
+            if not path.exists():
+                store.commit()
+            for snapshot in sorted(active - current):
+                try:
+                    store.publish([snapshot], args.budget_mib * MIB, args.role)
+                except ERRORS as exc:
+                    if store.pending.exists():
+                        raise
+                    store.index, _ = load_index(path)
+                    rejected.append(dict(snapshot=snapshot, error=str(exc)))
+            # Attach children first to preserve their inherited allocation IDs.
+            store.retire(current - active)
+            store.collect()
+        elif args.cmd == "retire":
+            require(index["mode"] == "publish", "edit the sync allowlist or source catalog")
+            store.retire(set(args.snapshot))
+        elif args.cmd == "gc":
+            store.collect()
+        emit(dict(summary(store.index), rejected=rejected))
+        require(not rejected, "some snapshots were not admitted")
+
+
+class Reader:
+    """Serialize changes with reads. Each mapping is pinned until unmap completes."""
+
+    def __init__(self, state, node, backend):
+        self.state = state
+        self.node = node
+        self.backend = backend
+        self.stamp = None
+        self.mappings = {}
+        self.objects = {}
+
+    def refresh(self):
+        path = self.state / "index.json"
+        st = path.stat()
+        stamp = (st.st_dev, st.st_ino, st.st_ctime_ns)
+        if stamp == self.stamp:
+            return
+        index, raw = load_index(path)
+        objects = {bytes.fromhex(token_of(e)): e for e in index["entries"]}
+        for token in self.mappings.keys() - objects.keys():
+            self.mappings.pop(token)[0].close()
+        for token, entry in objects.items():
+            if token not in self.mappings:
+                stack = contextlib.ExitStack()
+                view = stack.enter_context(self.backend.pinned(entry))
+                self.mappings[token] = stack, view
+        self.objects = objects
+        atomic_write(self.node / "index.json", raw)
+        self.stamp = stamp
+        emit(dict(summary(index), ready=socket.gethostname()))
+
+    def read(self, request):
+        token, snapshot, number = REQUEST.unpack(request)
+        entry = self.objects.get(token)
+        if entry is None or str(uuid.UUID(bytes=snapshot)) not in entry["snapshots"]:
+            return None
+        pos = number * BLOCK
+        if pos >= entry["size"]:
+            return None
+        data = self.mappings[token][1]
+        return bytes(data[pos:min(pos + BLOCK, entry["size"])])
 
     def close(self):
-        if self.lib:
-            self.call("pool_finish")
-
-    def allocate(self, provider):
-        if self.lib:
-            self.call("pool_allocate", self.name, self.size, provider.encode())
-        else:
-            with self.file.open("xb") as f:
-                try:
-                    f.truncate(self.size)
-                except BaseException:
-                    self.file.unlink()
-                    raise
-
-    def destroy(self):
-        if self.lib:
-            self.call("pool_free", self.name)
-        else:
-            self.file.unlink()
-
-    @contextlib.contextmanager
-    def mapping(self, write=False):
-        if not self.lib:
-            access = mmap.ACCESS_WRITE if write else mmap.ACCESS_READ
-            with self.file.open("r+b" if write else "rb") as f:
-                with mmap.mmap(f.fileno(), self.size, access=access) as data:
-                    yield data
-            return
-        ptr = ct.c_void_p()
-        self.call("pool_map", self.name, self.size, write, ct.byref(ptr))
-        try:
-            array = (ct.c_ubyte * self.size).from_address(ptr.value)
-            with memoryview(array).cast("B") as view:
-                yield view
-        finally:
-            self.call("pool_unmap", self.name, self.size, ptr)
+        with contextlib.ExitStack() as cleanup:
+            for stack, _ in self.mappings.values():
+                cleanup.callback(stack.close)
 
 
-def layer_path(repo, digest):
-    require(re.fullmatch(r"sha256:[0-9a-f]{64}", digest), "invalid managed digest")
-    return repo / "managed-layers" / (digest.replace(":", "_") + ".overlaybd.commit")
-
-
-def plan(args):
-    snapshot = str(uuid.UUID(args.snapshot))
-    repo = args.repository.resolve(strict=True)
-    record_path = repo / "catalog" / "records" / (snapshot + ".json")
-    record = json.loads(record_path.read_bytes())
-    committed = record.get("committed")
-    require(record.get("id") == snapshot and committed and not record.get("deleting", False),
-            "snapshot is not an active committed record")
-    entries = {}
-    used = 0
-    for role in ("rootfs", "memory"):
-        if args.role not in ("both", role):
-            continue
-        for item in committed[role + "_layers"]:
-            if role == "rootfs":
-                if "External" in item:
-                    continue
-                item = item["Managed"]
-            digest, size = item["digest"], item["size"]
-            path = layer_path(repo, digest)
-            require(path.resolve(strict=True) == path and path.is_file(), "invalid managed path")
-            require(type(size) is int and 0 < size == path.stat().st_size, "invalid layer size")
-            key = (role, digest)
-            if key not in entries:
-                entries[key] = dict(role=role, digest=digest, size=size, offset=used, blocks=[])
-                used += size
-    require(entries, "no eligible managed layers")
-    allocated = ((used + 4 * MIB - 1) // (4 * MIB)) * 4 * MIB
-    require(allocated <= args.budget_mib * MIB, "pool exceeds budget")
-    require(args.backend == "file" or args.provider, "specify the UB provider hostname")
-    return dict(version=1, generation=uuid.uuid4().hex, backend=args.backend,
-                provider=args.provider, snapshot=snapshot, repository=str(repo),
-                allocated=allocated, entries=list(entries.values()))
-
-
-def fill(index, data):
-    for entry in index["entries"]:
-        start, size = entry["offset"], entry["size"]
-        hasher = hashlib.sha256()
-        with layer_path(Path(index["repository"]), entry["digest"]).open("rb") as f:
-            for pos in range(0, size, BLOCK):
-                length = min(BLOCK, size - pos)
-                block = f.read(length)
-                require(len(block) == length, "short layer read")
-                hasher.update(block)
-                entry["blocks"].append(hashlib.sha256(block).hexdigest())
-                data[start + pos:start + pos + length] = block
-            require(not f.read(1), "layer grew during publish")
-        require("sha256:" + hasher.hexdigest() == entry["digest"], "managed digest mismatch")
-
-
-def publish(args, state):
-    path = state / "index.json"
-    require(not path.exists(), "drain and destroy this generation first")
-    index = plan(args)
-    with contextlib.closing(Segment(state, index, args.bridge)) as segment:
-        print(f"allocating {segment.name.decode()} bytes={segment.size}", flush=True)
-        segment.allocate(index["provider"])
-        try:
-            with segment.mapping(write=True) as data:
-                fill(index, data)
-            # Release write ownership and unmap before exposing any metadata.
-            atomic_write(path, json.dumps(index, separators=(",", ":")).encode())
-        except BaseException:
-            if not path.exists():
-                segment.destroy()
-            raise
-    print(f"published {index['generation']} layers={len(index['entries'])}", flush=True)
-
-
-def read_block(index, generation, data, request):
-    token, slot, block = REQUEST.unpack(request)
-    if token != generation or slot >= len(index["entries"]):
-        return None
-    entry = index["entries"][slot]
-    pos = block * BLOCK
-    if pos >= entry["size"]:
-        return None
-    start = entry["offset"] + pos
-    end = start + min(BLOCK, entry["size"] - pos)
-    require(0 <= start < end <= len(data), "invalid segment range")
-    return bytes(data[start:end])
-
-
-def serve(args, state, index, raw):
+def serve(args, state):
     node = private_dir(args.node)
-    require(node != state, "node directory must be local and distinct from pool state")
-    generation = bytes.fromhex(index["generation"])
+    require(node != state, "use a separate node-local directory")
     sock = node / "read.sock"
     stopping = False
 
@@ -219,20 +185,24 @@ def serve(args, state, index, raw):
 
     signal.signal(signal.SIGINT, stop)
     signal.signal(signal.SIGTERM, stop)
-    with (node / "server.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        with contextlib.closing(Segment(state, index, args.bridge)) as segment, \
-                segment.mapping() as data, socket.socket(socket.AF_UNIX) as server:
+    with lock(node / "server.lock"), lock(state / "readers.lock", shared=True):
+        index, _ = load_index(state / "index.json")
+        with contextlib.closing(Backend(state, index, args.bridge)) as backend, \
+                contextlib.closing(Reader(state, node, backend)) as reader, \
+                socket.socket(socket.AF_UNIX) as server:
             if sock.is_socket():
                 sock.unlink()
+            (node / "index.json").unlink(missing_ok=True)
             server.bind(str(sock))
             try:
                 server.listen(64)
                 server.settimeout(0.25)
-                atomic_write(node / "index.json", raw)
-                print(f"ready {index['backend']} {generation.hex()}", flush=True)
+                refresh_at = 0
                 reads = total = 0
                 while not stopping:
+                    if time.monotonic() >= refresh_at:
+                        reader.refresh()
+                        refresh_at = time.monotonic() + 0.25
                     try:
                         conn, _ = server.accept()
                     except socket.timeout:
@@ -244,34 +214,36 @@ def serve(args, state, index, raw):
                                 request = stream.read(REQUEST.size)
                             if len(request) != REQUEST.size:
                                 continue
-                            block = read_block(index, generation, data, request)
+                            block = reader.read(request)
                             if block is not None:
                                 conn.sendall(block)
                                 reads += 1
                                 total += len(block)
                         except OSError:
-                            continue  # Cancelled or timed-out client.
-                print(f"served reads={reads} bytes={total}", flush=True)
+                            continue
+                emit(dict(reads=reads, bytes=total))
             finally:
                 sock.unlink(missing_ok=True)
                 (node / "index.json").unlink(missing_ok=True)
 
 
-def verify(node, index, raw):
-    """Read every block via this node's socket. Never use the original file."""
-    node = private_dir(node)
+def verify(args, state):
+    """Check every requested block through the node socket, without any origin."""
+    node = private_dir(args.node)
+    index, raw = load_index(state / "index.json")
     require((node / "index.json").read_bytes() == raw, "different local generation")
-    token = bytes.fromhex(index["generation"])
     totals = {}
-    for slot, entry in enumerate(index["entries"]):
+    for entry in index["entries"]:
+        if args.snapshot and args.snapshot not in entry["snapshots"]:
+            continue
+        snapshot = uuid.UUID(args.snapshot or entry["snapshots"][0])
         hasher = hashlib.sha256()
         size = entry["size"]
-        require(len(entry["blocks"]) == (size + BLOCK - 1) // BLOCK, "bad block count")
         for number, expected in enumerate(entry["blocks"]):
             with socket.socket(socket.AF_UNIX) as conn:
                 conn.settimeout(3)
                 conn.connect(str(node / "read.sock"))
-                conn.sendall(REQUEST.pack(token, slot, number))
+                conn.sendall(REQUEST.pack(bytes.fromhex(entry["token"]), snapshot.bytes, number))
                 with conn.makefile("rb") as stream:
                     data = stream.read(BLOCK + 1)
             require(len(data) == min(BLOCK, size - number * BLOCK), "wrong response size")
@@ -280,10 +252,10 @@ def verify(node, index, raw):
         require("sha256:" + hasher.hexdigest() == entry["digest"], "wrong layer digest")
         role = entry["role"]
         totals[role] = totals.get(role, 0) + size
-    require(totals, "empty pool")
-    print(json.dumps(dict(node=socket.gethostname(), generation=index["generation"],
-                          backend=index["backend"], provider=index["provider"],
-                          snapshot=index["snapshot"], verified_bytes=totals)))
+    require(totals, "no matching layers")
+    require((state / "index.json").read_bytes() == raw, "index changed during verification")
+    emit(dict(summary(index), node=socket.gethostname(), verified_snapshot=args.snapshot,
+              verified_bytes=totals))
 
 
 def main():
@@ -291,42 +263,59 @@ def main():
     parser.add_argument("--state", type=Path, required=True, help="private shared POSIX directory")
     parser.add_argument("--bridge", type=Path, help="absolute path to libaenv_ubs.so for UB")
     commands = parser.add_subparsers(dest="cmd", required=True)
-    pub = commands.add_parser("publish")
-    pub.add_argument("--backend", choices=["ub", "file"], default="ub")
-    pub.add_argument("--provider")
-    pub.add_argument("--repository", type=Path, required=True)
-    pub.add_argument("--snapshot", required=True, help="committed Distributed snapshot UUID")
-    pub.add_argument("--role", choices=["rootfs", "memory", "both"], default="both")
-    pub.add_argument("--budget-mib", type=int, required=True)
+    pub = commands.add_parser("publish", help="add approved snapshots to a manual pool")
+    sync = commands.add_parser("sync", help="mirror approved committed POSIX snapshots")
+    for cmd in (pub, sync):
+        cmd.add_argument("--backend", choices=["ub", "file"], default="ub")
+        cmd.add_argument("--provider")
+        cmd.add_argument("--repository", type=Path, required=True)
+        cmd.add_argument("--role", choices=["rootfs", "memory", "both"], default="both")
+        cmd.add_argument("--budget-mib", type=int, required=True)
+    for cmd in (pub, commands.add_parser("retire")):
+        cmd.add_argument("--snapshot", action="append", type=snapshot_id, required=True)
+    sync.add_argument("--server", type=Path, required=True)
+    sync.add_argument("--config", type=Path, required=True)
+    sync.add_argument("--interval", type=int, default=0, help="poll seconds, 0 for one pass")
+    selection = sync.add_mutually_exclusive_group(required=True)
+    selection.add_argument("--allowlist", type=Path, help="approved UUIDs, one per line")
+    selection.add_argument("--all-distributed", action="store_true", help="isolated single-domain lab only")
     commands.add_parser("serve").add_argument("--node", type=Path, required=True)
-    commands.add_parser("verify").add_argument("--node", type=Path, required=True)
+    check = commands.add_parser("verify")
+    check.add_argument("--node", type=Path, required=True)
+    check.add_argument("--snapshot", type=snapshot_id)
+    commands.add_parser("status")
+    commands.add_parser("audit", help="query each UB allocation through the SDK")
+    commands.add_parser("reconcile").add_argument("--operation", required=True)
+    commands.add_parser("gc")
     commands.add_parser("destroy").add_argument("--drained-generation", required=True)
     args = parser.parse_args()
     os.umask(0o077)
     state = private_dir(args.state)
-    with (state / "pool.lock").open("a") as lock:
-        mode = fcntl.LOCK_SH if args.cmd in ("serve", "verify") else fcntl.LOCK_EX
-        fcntl.flock(lock, mode | fcntl.LOCK_NB)
-        if args.cmd == "publish":
-            publish(args, state)
+    if args.cmd == "serve":
+        return serve(args, state)
+    if args.cmd == "verify":
+        return verify(args, state)
+    interval = getattr(args, "interval", 0)
+    require(interval >= 0, "negative interval")
+    stopping = threading.Event()
+    if interval:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            signal.signal(sig, lambda *_: stopping.set())
+    while not stopping.is_set():
+        try:
+            with lock(state / "pool.lock", shared=args.cmd in ("status", "audit")):
+                update(args, state)
+        except ERRORS as exc:
+            if not interval:
+                raise
+            print(f"sync error: {exc}", file=sys.stderr, flush=True)
+        if not interval:
             return
-        path = state / "index.json"
-        raw = path.read_bytes()
-        index = json.loads(raw)
-        require(index["version"] == 1 and len(raw) <= MAX_INDEX, "invalid index")
-        if args.cmd == "serve":
-            serve(args, state, index, raw)
-        elif args.cmd == "verify":
-            verify(args.node, index, raw)
-        else:
-            require(args.drained_generation == index["generation"], "generation mismatch")
-            with contextlib.closing(Segment(state, index, args.bridge)) as segment:
-                segment.destroy()
-                path.unlink()
+        stopping.wait(interval)
 
 
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, ValueError, RuntimeError, KeyError, TypeError) as error:
+    except ERRORS as error:
         sys.exit(f"pool error: {error}")

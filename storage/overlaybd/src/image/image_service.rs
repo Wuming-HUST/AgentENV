@@ -146,8 +146,10 @@ impl ImageService {
 
         Ok(Self {
             inner: Arc::new(ImageServiceInner {
-                ub_pool: crate::backend::ub_pool::Pool::load(global_config.ub_pool_dir.as_deref())
-                    .await,
+                ub_pool: global_config
+                    .ub_pool_dir
+                    .as_deref()
+                    .map(crate::backend::ub_pool::Pool::new),
                 config_path,
                 global_config,
                 p2p_publish_url,

@@ -19,7 +19,12 @@ use tokio::process::Command;
 
 const SIZE: usize = 192 * 1024;
 
-async fn sealed(repo: &Path, byte: u8, role: LayerRole) -> Result<(ManagedLayer, PathBuf)> {
+async fn sealed(
+    repo: &Path,
+    byte: u8,
+    len: usize,
+    role: LayerRole,
+) -> Result<(ManagedLayer, PathBuf)> {
     let data = repo.join("staging.data");
     let layer = create_file_rw(LayerInfo::new(
         Arc::new(LocalFile::new(&data)?),
@@ -27,7 +32,7 @@ async fn sealed(repo: &Path, byte: u8, role: LayerRole) -> Result<(ManagedLayer,
         SIZE as u64,
     ))
     .await?;
-    layer.write_at(0, &vec![byte; SIZE]).await?;
+    layer.write_at(0, &vec![byte; len]).await?;
     layer.close_seal().await?;
     let info = FileDigest::describe(&data).await?;
     let key = BlobKey::Layer {
@@ -44,6 +49,30 @@ async fn sealed(repo: &Path, byte: u8, role: LayerRole) -> Result<(ManagedLayer,
         },
         final_path,
     ))
+}
+
+fn seed_snapshot(repo: &Path, record: &SnapshotRecord) -> Result<()> {
+    let record_path = repo.join(DocumentKey::SnapshotRecord(record.id.clone()).posix_path());
+    fs::create_dir_all(record_path.parent().unwrap())?;
+    fs::write(record_path, serde_json::to_vec(record)?)?;
+    let snapshot = repo.join(BlobKey::posix_snapshot_dir(&record.id));
+    fs::create_dir_all(&snapshot)?;
+    let vm_state = snapshot.join(SNAPSHOT_ARTIFACT_LAYOUT.vm_state);
+    fs::write(&vm_state, b"stub")?;
+    let manifest = SandboxSnapshotManifest::new(
+        FIRECRACKER_BACKEND,
+        vm_state,
+        snapshot.join(SNAPSHOT_ARTIFACT_LAYOUT.memory_image_config),
+        SIZE as u64,
+        snapshot.join(SNAPSHOT_ARTIFACT_LAYOUT.rootfs_image_config),
+        SIZE as u64,
+        &[],
+    )?;
+    fs::write(
+        snapshot.join(SNAPSHOT_ARTIFACT_LAYOUT.firecracker_manifest),
+        serde_json::to_vec(&manifest)?,
+    )?;
+    Ok(())
 }
 
 fn workspace(mut image: ImageConfig, root: &Path, name: &str) -> Result<ImageConfig> {
@@ -74,33 +103,14 @@ async fn exercise_snapshot(kernel_devices: bool) -> Result<()> {
     let root = temp.path();
     let repo = root.join("repository");
     fs::create_dir_all(repo.join("managed-layers"))?;
-    let (disk, disk_path) = sealed(&repo, 0x11, LayerRole::Rootfs).await?;
-    let (ram, ram_path) = sealed(&repo, 0x22, LayerRole::Memory).await?;
+    let (disk, disk_path) = sealed(&repo, 0x11, SIZE, LayerRole::Rootfs).await?;
+    let (ram, ram_path) = sealed(&repo, 0x22, SIZE, LayerRole::Memory).await?;
     let record = Arc::new(SnapshotRecord::mock_ready(CommittedSnapshot {
         rootfs_layers: vec![OverlaybdLayerRef::Managed(disk)],
         memory_layers: vec![ram],
         ..CommittedSnapshot::mock()
     }));
-    let record_path = repo.join(DocumentKey::SnapshotRecord(record.id.clone()).posix_path());
-    fs::create_dir_all(record_path.parent().unwrap())?;
-    fs::write(record_path, serde_json::to_vec(record.as_ref())?)?;
-    let snapshot = repo.join(BlobKey::posix_snapshot_dir(&record.id));
-    fs::create_dir_all(&snapshot)?;
-    let vm_state = snapshot.join(SNAPSHOT_ARTIFACT_LAYOUT.vm_state);
-    fs::write(&vm_state, b"stub")?;
-    let manifest = SandboxSnapshotManifest::new(
-        FIRECRACKER_BACKEND,
-        vm_state,
-        snapshot.join(SNAPSHOT_ARTIFACT_LAYOUT.memory_image_config),
-        SIZE as u64,
-        snapshot.join(SNAPSHOT_ARTIFACT_LAYOUT.rootfs_image_config),
-        SIZE as u64,
-        &[],
-    )?;
-    fs::write(
-        snapshot.join(SNAPSHOT_ARTIFACT_LAYOUT.firecracker_manifest),
-        serde_json::to_vec(&manifest)?,
-    )?;
+    seed_snapshot(&repo, &record)?;
     let node = root.join("node");
     let mut config = AppConfig::default();
     config.snapshot.local_cache_path = root.join("snapshots");
@@ -139,6 +149,7 @@ async fn exercise_snapshot(kernel_devices: bool) -> Result<()> {
     let helper = || {
         let mut cmd = Command::new("python3");
         cmd.kill_on_drop(true)
+            .arg("-B")
             .arg(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/scripts/ub-pool/pool.py"
@@ -154,7 +165,7 @@ async fn exercise_snapshot(kernel_devices: bool) -> Result<()> {
                 "--backend",
                 "file",
                 "--budget-mib",
-                "4",
+                "16",
                 "--repository"
             ])
             .arg(&repo)
@@ -185,9 +196,6 @@ async fn exercise_snapshot(kernel_devices: bool) -> Result<()> {
     let ram_bytes = fs::read(&ram_path)?;
     fs::write(&disk_path, vec![0; disk_bytes.len()])?;
     fs::write(&ram_path, vec![0; ram_bytes.len()])?;
-    if kernel_devices {
-        return exercise_devices(&config, root, manifest).await;
-    }
     let a = ImageFile::open(
         workspace(rootfs.clone(), root, "A")?,
         disk_service.clone(),
@@ -209,11 +217,95 @@ async fn exercise_snapshot(kernel_devices: bool) -> Result<()> {
     assert_eq!(a.read_at(0, 4096).await?.as_ref(), [0x77; 4096]);
     let mut stale = rootfs.clone();
     stale.lowers[0].snapshot_origin.as_mut().unwrap().snapshot = SnapshotId::generate().to_string();
-    assert!(ImageFile::open(stale, disk_service, None).await.is_err());
+    assert!(ImageFile::open(stale, disk_service.clone(), None)
+        .await
+        .is_err());
     let mut wrong = memory.clone();
     wrong.lowers[0].snapshot_origin.as_mut().unwrap().role = SnapshotRole::Rootfs;
-    assert!(ImageFile::open(wrong, ram_service, None).await.is_err());
+    assert!(ImageFile::open(wrong, ram_service.clone(), None)
+        .await
+        .is_err());
 
+    // Hot-publish a child on top of the now-corrupt parent originals. Reading
+    // or copying either parent from the repository would fail verification.
+    let mut layers = record.committed.clone().unwrap();
+    let (disk_delta, disk_delta_path) = sealed(&repo, 0x55, 4096, LayerRole::Rootfs).await?;
+    let (ram_delta, ram_delta_path) = sealed(&repo, 0x66, 4096, LayerRole::Memory).await?;
+    layers
+        .rootfs_layers
+        .push(OverlaybdLayerRef::Managed(disk_delta));
+    layers.memory_layers.push(ram_delta);
+    let child = Arc::new(SnapshotRecord::mock_ready(layers));
+    seed_snapshot(&repo, &child)?;
+    let resolved = resolver.resolve(Arc::clone(&child)).await?;
+    let wait_reader = || async {
+        let published = fs::read(root.join("pool/index.json"))?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while fs::read(node.join("index.json")).ok().as_ref() != Some(&published) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
+        anyhow::Ok(())
+    };
+    ensure!(
+        helper()
+            .args([
+                "publish",
+                "--backend",
+                "file",
+                "--budget-mib",
+                "16",
+                "--repository"
+            ])
+            .arg(&repo)
+            .arg("--snapshot")
+            .arg(child.id.to_string())
+            .status()
+            .await?
+            .success(),
+        "child publish failed"
+    );
+    wait_reader().await?;
+    for delta in [&disk_delta_path, &ram_delta_path] {
+        fs::write(delta, vec![0; fs::metadata(delta)?.len() as usize])?;
+    }
+    let runtime = resolved.manifest();
+    if kernel_devices {
+        exercise_devices(&config, root, manifest, runtime).await?;
+    }
+    let disk_child = ImageFile::open(
+        load_image_config(&runtime.rootfs.image_config_path)?,
+        disk_service.clone(),
+        None,
+    )
+    .await?;
+    let ram_child = ImageFile::open(
+        load_image_config(&runtime.memory.image_config_path)?,
+        ram_service.clone(),
+        None,
+    )
+    .await?;
+    assert_eq!(disk_child.read_at(0, 4096).await?.as_ref(), [0x55; 4096]);
+    assert_eq!(ram_child.read_at(0, 4096).await?.as_ref(), [0x66; 4096]);
+    assert_eq!(mem.read_at(0, 4096).await?.as_ref(), [0x22; 4096]);
+    assert_eq!(a.read_at(0, 4096).await?.as_ref(), [0x77; 4096]);
+    ensure!(
+        helper()
+            .args(["retire", "--snapshot"])
+            .arg(record.id.to_string())
+            .status()
+            .await?
+            .success(),
+        "parent retirement failed"
+    );
+    wait_reader().await?;
+    assert_eq!(disk_child.read_at(8192, 4096).await?.as_ref(), [0x11; 4096]);
+    assert_eq!(ram_child.read_at(8192, 4096).await?.as_ref(), [0x22; 4096]);
+    // The retired UUID cannot reuse a still-live child's common layers.
+    assert!(ImageFile::open(memory.clone(), ram_service, None)
+        .await
+        .is_err());
     fs::write(&disk_path, disk_bytes)?;
     reader.kill().await?;
     assert_eq!(a.read_at(8192, 4096).await?.as_ref(), [0x11; 4096]);
@@ -229,7 +321,8 @@ async fn exercise_snapshot(kernel_devices: bool) -> Result<()> {
 async fn exercise_devices(
     config: &AppConfig,
     root: &Path,
-    manifest: &SandboxSnapshotManifest,
+    parent: &SandboxSnapshotManifest,
+    child: &SandboxSnapshotManifest,
 ) -> Result<()> {
     use uvm_ublk_daemon::{
         CreateOverlaybdRuntimeDeviceRequest, UblkDaemonClient, UblkDaemonSpawnConfig,
@@ -254,21 +347,24 @@ async fn exercise_devices(
     })
     .await?;
     let result = async {
-        let (memory_id, memory) = daemon
-            .create_overlaybd(
-                &manifest.memory.image_config_path,
-                &config.memory_snapshot.overlaybd_global_config_path,
-            )
-            .await?;
         let mut probe = Command::new("python3");
         probe
             .arg("-c")
             .arg(include_str!("../../scripts/ub-pool/tests/kernel_probe.py"))
-            .arg(SIZE.to_string())
-            .arg(&memory);
-        let mut ids = vec![memory_id];
-        let source = &manifest.rootfs.image_config_path;
-        for name in ["a", "b"] {
+            .arg(SIZE.to_string());
+        let mut ids = Vec::new();
+        for manifest in [parent, child] {
+            let (memory_id, memory) = daemon
+                .create_overlaybd(
+                    &manifest.memory.image_config_path,
+                    &config.memory_snapshot.overlaybd_global_config_path,
+                )
+                .await?;
+            ids.push(memory_id);
+            probe.arg(memory);
+        }
+        for (name, manifest) in [("a", parent), ("b", parent), ("c", child)] {
+            let source = &manifest.rootfs.image_config_path;
             let runtime_dir = root.join(name);
             let disk = daemon
                 .create_overlaybd_runtime_device(CreateOverlaybdRuntimeDeviceRequest {

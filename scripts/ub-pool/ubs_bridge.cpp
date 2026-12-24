@@ -46,3 +46,27 @@ extern "C" int pool_unmap(const char *name, size_t size, void *address)
 
 extern "C" int pool_free(const char *name) { return ubsmem_shmem_deallocate(name); }
 extern "C" int pool_finish() { return ubsmem_finalize(); }
+
+// Keep SDK-specific struct layout on this side of the ABI. Query failures
+// are never interpreted as proof that an allocation has disappeared.
+extern "C" int pool_lookup(const char *name, size_t expected, uint64_t *ids, size_t capacity,
+                           uint32_t *count, uint64_t *unit)
+{
+    ubsmem_shmem_info_t info{};
+    int rc = ubsmem_shmem_lookup(name, &info);
+    if (rc != UBSM_OK) return rc;
+    if (info.size != expected || std::strncmp(info.name, name, sizeof(info.name)) ||
+        info.mem_num > MAX_MEMID_NUM || info.mem_num > capacity) return EINVAL;
+    std::memcpy(ids, info.mem_id_list, info.mem_num * sizeof(*ids));
+    *count = info.mem_num;
+    *unit = info.mem_unit_size;
+    return 0;
+}
+
+extern "C" int pool_require_absent(const char *name)
+{
+    ubsmem_shmem_info_t info{};
+    int rc = ubsmem_shmem_lookup(name, &info);
+    if (rc == UBSM_ERR_NOT_FOUND) return 0;
+    return rc == UBSM_OK ? EEXIST : rc;
+}

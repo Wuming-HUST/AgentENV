@@ -361,7 +361,7 @@ impl RepositoryRuntimeResolver {
         };
         // Keep pre-existing runtime configs intact when the UB pool is enabled.
         let relative_path = if pool_role.is_some() {
-            format!("ub-pool-v1/{relative_path}")
+            format!("ub-pool-v2/{relative_path}")
         } else {
             relative_path.to_owned()
         };

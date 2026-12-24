@@ -2,15 +2,19 @@
 #include <ubs_mem.h>
 #include <sys/mman.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <cstring>
 #include <string>
+#include <unordered_map>
 
 namespace {
 bool initialized = false;
-void *mapping = nullptr;
-size_t length = 0;
-int protection = PROT_NONE;
+struct Mapping {
+    size_t length;
+    int protection;
+};
+std::unordered_map<void *, Mapping> mappings;
 std::string path(const char *name) { return std::string(TEST_POOL_DIR) + "/" + name; }
 }
 
@@ -25,7 +29,7 @@ int ubsmem_initialize(const ubsmem_options_t *options)
 
 int ubsmem_finalize()
 {
-    if (!initialized || mapping) return 1;
+    if (!initialized || !mappings.empty()) return 1;
     initialized = false;
     return 0;
 }
@@ -47,32 +51,48 @@ int ubsmem_shmem_allocate_with_provider(const ubs_mem_provider_t *provider, cons
 int ubsmem_shmem_map(void *addr, size_t size, int prot, int flags, const char *name,
                      off_t offset, void **out)
 {
-    if (!initialized || mapping || addr || prot != PROT_NONE || flags != MAP_SHARED || offset) return 1;
+    if (!initialized || addr || prot != PROT_NONE || flags != MAP_SHARED || offset) return 1;
     int fd = open(path(name).c_str(), O_RDWR);
     if (fd < 0) return 1;
     void *p = mmap(nullptr, size, prot, flags, fd, 0);
     close(fd);
     if (p == MAP_FAILED) return 1;
-    *out = mapping = p;
-    length = size;
+    *out = p;
+    mappings.emplace(p, Mapping{size, PROT_NONE});
     return 0;
 }
 
 int ubsmem_shmem_set_ownership(const char *, void *addr, size_t size, int prot)
 {
-    if (addr != mapping || size != length || ((protection == PROT_NONE) == (prot == PROT_NONE))) return 1;
-    protection = prot;
+    auto it = mappings.find(addr);
+    if (it == mappings.end() || size != it->second.length ||
+        ((it->second.protection == PROT_NONE) == (prot == PROT_NONE))) return 1;
+    it->second.protection = prot;
     return mprotect(addr, size, prot);
 }
 
 int ubsmem_shmem_unmap(void *addr, size_t size)
 {
-    if (addr != mapping || size != length || protection != PROT_NONE) return 1;
-    mapping = nullptr;
+    auto it = mappings.find(addr);
+    if (it == mappings.end() || size != it->second.length || it->second.protection != PROT_NONE) return 1;
+    mappings.erase(it);
     return munmap(addr, size);
 }
 
 int ubsmem_shmem_deallocate(const char *name)
 {
-    return initialized && !mapping ? unlink(path(name).c_str()) : 1;
+    return initialized && mappings.empty() ? unlink(path(name).c_str()) : 1;
+}
+
+int ubsmem_shmem_lookup(const char *name, ubsmem_shmem_info_t *info)
+{
+    if (!initialized || !info || std::strlen(name) > MAX_SHM_NAME_LENGTH) return 1;
+    struct stat st{};
+    if (stat(path(name).c_str(), &st)) return UBSM_ERR_NOT_FOUND;
+    std::memcpy(info->name, name, std::strlen(name) + 1);
+    info->size = st.st_size;
+    info->mem_num = 1;
+    info->mem_unit_size = st.st_size;
+    info->mem_id_list[0] = st.st_ino;
+    return 0;
 }

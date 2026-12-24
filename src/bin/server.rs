@@ -12,7 +12,7 @@ use agentenv::snapshot::{store_image_layers, SnapshotManager};
 use agentenv::template::TemplateBuilder;
 use agentenv::volume::{VolumeLimits, VolumeManager};
 use axum::serve::ListenerExt;
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use tokio::sync::oneshot;
 use tracing::{info, warn};
 
@@ -49,8 +49,25 @@ struct ServerCli {
     runtime_group: String,
 
     /// Path to config file (same as AENV_CONFIG_PATH).
-    #[arg(long)]
+    #[arg(long, global = true)]
     config: Option<std::path::PathBuf>,
+
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    Snapshot {
+        #[command(subcommand)]
+        command: SnapshotCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SnapshotCommand {
+    /// List active committed snapshot IDs for the POSIX UB pool controller.
+    UbCatalog,
 }
 
 #[tokio::main]
@@ -65,6 +82,21 @@ async fn main() -> anyhow::Result<()> {
         agentenv::cfg::ConfigManager::init_global()?
     };
     let config = config_manager.config();
+
+    if let Some(Command::Snapshot {
+        command: SnapshotCommand::UbCatalog,
+    }) = cli.command
+    {
+        let (repository, snapshots) =
+            agentenv::snapshot::backends::list_posix_ub_pool_snapshots(config).await?;
+        let catalog = serde_json::json!({
+            "version": 1,
+            "repository": repository,
+            "snapshots": snapshots
+        });
+        println!("{catalog}");
+        return Ok(());
+    }
 
     if cli.setup_only {
         agentenv::setup::ensure_provisioning(config).await?;

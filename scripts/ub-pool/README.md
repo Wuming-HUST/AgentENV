@@ -1,123 +1,169 @@
-# AgentENV 的 UB 共享池实验版
+# AgentENV 多快照 UB 共享池 v2
 
-首版供单个信任域内的两台 Linux 测试节点使用。一次预置一个已提交的 Distributed 快照，可只选 rootfs、只选 memory，或同时选择两者。每次发布生成随机代号，只读者可以并存。仓库和 SQL 目录继续负责原件、授权与生命周期。
+此分支供同一信任域的 Linux 节点做内网实验。默认关闭。沿用 OverlayBD + ublk，支持 v0.2.7 POSIX 仓库中已提交的快照。可以只选 rootfs、只选 memory 或同时选择两者。UBS-Mem 默认使用指定 provider 的 CACHE 共享段。普通文件模拟必须显式传 `--backend file`。
 
-## 数据路径
+## 对照分支与实验边界
 
-1. 管理员从同一 POSIX 仓库选择一个有权共享的快照 UUID。[发布工具](pool.py) 读取 `catalog/records/<UUID>.json`，只选 `committed.rootfs_layers[].Managed` 和 `committed.memory_layers[]`。同一角色内同摘要的对象只存一次。按仓库的原始编码字节复制，逐层核对长度和 SHA-256，按 64 KiB 建立校验表。所有对象合用一个按 4 MiB 向上取整的共享段。
-2. [SDK 适配层](ubs_bridge.cpp) 用指定 provider 创建 CACHE 共享段，整段以 `PROT_NONE` 映射。写者取得读写权限，填充后放弃所有权并解除映射，再原子发布索引。A、B 各自的本地读进程取得只读权限。请求通过 Unix socket 到本机读进程，跨节点数据由 UB 提供。
-3. [快照解析器](../../src/snapshot/resolver.rs) 为本地受管层写入快照 ID 和角色。启用时使用单独的 `ub-pool-v1` 运行配置缓存，兼容开关切换前已存在的 `image.json`。附加盘、外部层、活动 upper 和本机暂停增量不参与。持久清单保持原样。
-4. [OverlayBD](../../storage/overlaybd/src/image/image_file.rs) 打开原文件，在 tar、ZFile 和 LSMT 处理之前插入 [PoolLower](../../storage/overlaybd/src/backend/ub_pool.rs)。匹配快照、角色、仓库绝对路径、摘要、长度。没有匹配时直接走原流程。池索引由 ImageService 启动时加载一次。
-5. 每个块请求携带发布代号、对象序号和块号。读完整校验块，核对摘要后返回所需范围。一次逻辑读取的池端总时限为 250 ms。超时、短读、连接失败或坏块均丢弃全部结果，向原件重新读取并逐块校验。该打开的层在重新打开前持续回源。单个 ImageService 有 32 个并行池读取名额，过载时仅本次回源。原件失败或内容不符则报错。原仓库本身的超时仍由原路径控制。
-6. 每个节点继续通过本机 ublk 提供块设备。rootfs 写入私有 upper，内存设备交由 Firecracker 做私有映射。UB 侧只共享源对象，本机页缓存、解压缓冲和 CoW 页仍占内存。
+| 分支 | 对照目标 | 具体操作 |
+|---|---|---|
+| `main`，基线 `59e66647` | 原生快照恢复 | 不设置 UB 配置 |
+| `feat/ub-snapshot-pool`，`101cbf35` | v1 单快照整段预置 | 按该分支 README 操作 |
+| `feat/ub-multisnapshot-pool` | v2 多代同时使用、增量发布和回收 | 按本文操作 |
 
-## 无 UB 的本地验证
+每个分支单独编译 server 和 uvm-ublk-daemon，使用独立的运行目录、控制目录、节点目录和测试配置。v1 与 v2 的索引、SDK 桥接库及 socket 协议不兼容。每个分支都用同一份只读测试数据或一致的隔离副本，禁止接入线上状态。切换前先按文末步骤排空旧实例。
 
-在仓库根目录使用普通用户和隔离测试目录。需要 Linux、Rust 构建依赖、Python 3.9+。测试会自行生成临时数据。
+**共享单位是已封存层的编码字节。** 例如父快照 A 引用根盘 R 和内存 M，子快照 B 引用 R、M 及增量 R1、M1，池内共四段，R/M 各两份引用。删除 A 后 B 继续使用原 R/M。压实、重新编码等操作导致摘要变化时按新对象处理。不同 ublk 仍可在主机上各自缓存同一逻辑页。Firecracker 继续使用本机 File 后端和私有映射。没有跨机物理页合并、脏页共享或跨代际宿主页缓存去重。
+
+- [快照解析](../../src/snapshot/resolver.rs) 仅为本地受管的 `rootfs_layers[].Managed` 和 `memory_layers[]` 下发角色和 UUID。运行配置位于 `cache/runtime/<id>/ub-pool-v2/` 下。OS、Toolkit 和 Workspace 初始内容是否入池取决于实际清单。未按文件用途自动拆层。
+- 外部层、独立 tools 盘、附加盘、卷、活动 upper、本机暂停增量、VM State 和配置文件沿用原路径。保存快照仍由 AgentENV 完成。只有已提交且未进入删除流程的快照才参与自动同步。
+- [控制器](pool.py) 通过 [只读管理命令](../../src/bin/server.rs) 获取 POSIX 目录中已提交且未删除的快照 UUID。同步有轮询延迟，运行时授权与原件的生命周期继续由 AgentENV 管理。原件仍须可打开，正被删除的快照可能入池失败，控制器下轮核对。
+- [分配与回收](pool_store.py) 在同一仓库按角色和 SHA-256 复用层。每个对象独立申请一个 4 MiB 向上取整的段，按 64 KiB 建校验表。发布前核对整层，写者解除映射后原子替换索引。每次分配生成新 token。成员变化时仍在使用的对象保持原 token。
+- 每节点读进程经 [SDK 桥接](ubs_bridge.cpp) 将各段只读映射，约每 250 ms 检查目录变化，映射成功后更新节点索引。[OverlayBD](../../storage/overlaybd/src/backend/ub_pool.rs) 每次打开层时检查索引变化，校验 UUID、角色、路径、摘要和长度，在 tar/ZFile/LSMT 之前接入。旧句柄使用原 token，读进程逐请求检查成员。被撤下的成员在读进程刷新后回源。此前已缓存的数据仍可能被读取，退池不承担访问授权撤销职责。
+- 单次池读总时限 250 ms，每个 ImageService 最多 32 个并行池读。过载时本次回源。短读、超时或校验失败时，丢弃整次结果并从原件重新读取校验，直到重新打开该层。已有普通句柄不会自动升级为池读。池和原件均损坏时读失败。未匹配层按原路径处理。
+
+## 1. 两台节点准备
+
+需要匹配的 UBS-Mem 驱动、服务、头文件和 SDK 库。桥接基于 UBS-Mem `8efca13`。先跑平台自带 CACHE 示例，确认一写多读、指定 provider 和查询权限。两个节点用相同的受信任服务 UID、同一绝对路径的 POSIX 仓库和一致的元数据目录。控制目录放在支持跨机 flock、原子 rename、独占创建、rmdir 和目录 fsync 的共享文件系统。节点目录只能放在本机。目录及所有父目录不能被其他用户替换，索引、socket、内存段、验证回执不要暴露给 Guest。使用无凭据、可重建的隔离模板。
+
+在仓库根目录执行，按实际环境设置下列变量。每个终端保持相同设置。示例使用 debug 构建做功能验证，性能对照要统一构建选项。
+
+```bash
+make build-server
+make build-ublk PROFILE=debug
+BIN="${CARGO_TARGET_DIR:-$PWD/target}/debug"
+SERVER="$BIN/server"
+export AENV_UBLK_DAEMON_BINARY_PATH="$BIN/uvm-ublk-daemon"
+export AENV_CONFIG_PATH=/opt/aenv-lab/node.toml
+UBS_INCLUDE=/opt/ubs-mem/include
+UBS_LIB=/opt/ubs-mem/lib64
+BRIDGE="$BIN/libaenv_ubs_v2.so"
+c++ -std=c++17 -Wall -Wextra -Werror -shared -fPIC -I"$UBS_INCLUDE" \
+  scripts/ub-pool/ubs_bridge.cpp -L"$UBS_LIB" -lubsm_sdk -Wl,-z,defs -o "$BRIDGE"
+POOL=scripts/ub-pool/pool.py
+STATE=/mnt/shared/aenv-pool-v2
+NODE=/run/aenv-lab/ub-pool-v2
+REPO=/mnt/shared/snapshot-store/repository
+PROVIDER=node-a
+ALLOW=/opt/aenv-lab/approved-snapshots.txt
+PARENT='<父快照 UUID>'
+CHILD='<子快照 UUID>'
+umask 077
+```
+
+使动态加载器可找到 libubsm_sdk.so。控制端 A 运行以下命令，核对输出中仓库路径和待测快照。确认没有从其他终端继承错误的数据库或配置环境变量。
+
+```bash
+"$SERVER" snapshot ub-catalog --config "$AENV_CONFIG_PATH"
+```
+
+## 2. A 节点发布，任选一种控制模式
+
+每个池固定仓库、后端、provider、角色及控制模式。以下 8192 MiB 是示例上限，含未释放段和每层对齐开销。可将 `--role both` 换成 `rootfs` 或 `memory`，各组使用独立目录。单索引上限 32 MiB，按 64 KiB 校验表估算可容纳约 30 GiB 原始对象，实际受引用数和平台资源限制。池满不会驱逐有引用的对象。
+
+### 自动同步
+
+由管理员准备本机白名单文件，每行一个批准的裸 UUID，用原子替换方式更新。先列 A，再将 B 加入白名单。空白名单表示全部撤下。控制器每轮重新读取白名单和 POSIX 快照目录。只有在整个目录都属于同一隔离实验域时，才可将 `--allowlist "$ALLOW"` 替换成 `--all-distributed`，这样后续提交的快照也会自动入池。
+
+```bash
+python3 -B "$POOL" --state "$STATE" --bridge "$BRIDGE" sync \
+  --server "$SERVER" --config "$AENV_CONFIG_PATH" --repository "$REPO" \
+  --provider "$PROVIDER" --role both --budget-mib 8192 \
+  --allowlist "$ALLOW" --interval 5
+```
+
+省略 `--interval` 只运行一次。目录查询失败时保留最近的索引。普通坏对象或超预算按快照拒绝，检查输出中的 `rejected`，单次模式有拒绝会非零退出，循环模式下轮重试。每轮先添加新引用，再撤下不再入选的 UUID，最后尝试回收。收紧预算只限制新分配。连续模式用 SIGTERM 等待本轮完成。
+
+### 手动发布
+
+此模式供已确认权限和提交状态的管理员使用，直接读取指定 UUID 的 POSIX 记录。首次只发布 A。在两端读进程启动后再发布 B，观察在线更新。也可一次传多个 `--snapshot`，同一批次原子发布。重复发布相同快照不会重新分配。
+
+```bash
+python3 -B "$POOL" --state "$STATE" --bridge "$BRIDGE" publish \
+  --provider "$PROVIDER" --repository "$REPO" --snapshot "$PARENT" \
+  --role both --budget-mib 8192
+```
+
+## 3. A、B 节点各运行一个读进程
+
+两端各自执行，等待输出 `ready` 以及一致的 `generation`，保留进程。新加子快照无需重启 daemon。在隔离测试配置中设置 `[ublk.overlaybd]` 下的 `ub_pool_dir` 为本机 NODE 绝对路径，也可以在启动 AgentENV 的终端使用下方环境变量。
+
+```bash
+export AENV_UBLK_OVERLAYBD_UB_POOL_DIR="$NODE"
+python3 -B "$POOL" --state "$STATE" --bridge "$BRIDGE" serve --node "$NODE"
+```
+
+手动模式在 A 的另一个终端追加 B。自动模式由白名单或专用目录驱动。
+
+```bash
+python3 -B "$POOL" --state "$STATE" --bridge "$BRIDGE" publish \
+  --provider "$PROVIDER" --repository "$REPO" --snapshot "$CHILD" \
+  --role both --budget-mib 8192
+```
+
+## 4. 双机验收
+
+目录稳定后，在两端执行。读进程目录落后时等待新 generation 再核对。若同步正在持有排他锁，status 和 audit 会提示忙，稍后重试。
+
+```bash
+python3 -B "$POOL" --state "$STATE" status
+python3 -B "$POOL" --state "$STATE" --bridge "$BRIDGE" audit
+python3 -B "$POOL" --state "$STATE" verify --node "$NODE" --snapshot "$PARENT"
+python3 -B "$POOL" --state "$STATE" verify --node "$NODE" --snapshot "$CHILD"
+```
+
+| 检查 | 通过条件 |
+|---|---|
+| 对象复用 | 同摘要同角色的公共层保持同一 token，refs 从 1 变 2。新分配只含新增摘要。若层被压实，按实际清单解释。 |
+| UB 分配 | 两端 backend 为 ub，generation 一致。audit 调用 SDK 查询每段名称、大小、内存 ID 数量及有序摘要，核对平台实际导出位置和 UB 链路读计数。查询未提供 ID 时 audit 失败。 |
+| 字节正确 | verify 强制逐块经节点 socket 读取，核对每块及整层摘要，无回源。核对每个快照的 verified_bytes 包含预期角色。该操作会预热缓存。 |
+| 真实恢复 | 两端从 A、B 各启动实例，核对父层公共文件和常驻进程内存标记、B 的增量。观察 daemon 的 `overlaybd_ub_pool_bytes_total`，核对 `role=rootfs/memory` 与 `source=pool/origin` 的增量。未匹配和已有缓存命中可能没有计数。 |
+| 写隔离与故障 | 各实例改写同一路径和内存标记，各完成两轮 pause/resume。停一个读进程，触及仍打开且未缓存的数据，核对 `overlaybd_ub_pool_fallback_total`、返回内容。原件可用时工具应继续正常执行。 |
+| 生命周期 | 先撤 A，B 必须仍能读公共层和增量。再撤 B，等两端更新且 GC 完成，检查未释放量和 SDK 记录。 |
+
+`referenced_bytes` 按快照引用累计，`unique_bytes` 按角色和摘要去重，差值 `reused_bytes` 是共享对象的逻辑重复量。`allocated_bytes` 计入每段对齐和 `pending_free_bytes`。这些数值不能代表全机内存节省。性能实验另设冷启动窗口，分别测量原生、只开根盘、只开内存、同时启用。记录提供端实际分配、消费端 ublk 驻留、匿名 CoW、解压缓冲、UB 流量、首次工具结果与恢复尾延迟。当前每 64 KiB 块单建连接，读进程串行，尚未引入 URMA、热页迁移、EROFS 或 VMM 直接映射。
+
+## 5. 撤下、回收和回退
+
+手动模式先撤引用，自动模式从白名单移除或等待快照进入删除流程。两者均可单独执行 gc。每个映射在共享目录中保留一个 `pins-<token>/<随机 ID>` 文件，成功解除映射后才清除。最后一个引用撤下后，只有空目录被原子移除时才可释放。若尚未排空，稍后再运行 gc。GC 会改变 generation，销毁前重新查看 status。
+
+```bash
+python3 -B "$POOL" --state "$STATE" --bridge "$BRIDGE" retire --snapshot "$PARENT"
+python3 -B "$POOL" --state "$STATE" --bridge "$BRIDGE" gc
+```
+
+完全回退时停止同步控制器，排空测试实例，移除配置和环境变量，重启测试 server 与 daemon。对所有读进程发送 SIGTERM 并等其退出。确认平台无残留映射后，在 A 执行以下命令。destroy 不删除 POSIX 仓库原件。
+
+```bash
+python3 -B "$POOL" --state "$STATE" status
+GENERATION='<上一步的 generation>'
+python3 -B "$POOL" --state "$STATE" --bridge "$BRIDGE" destroy --drained-generation "$GENERATION"
+```
+
+发生进程崩溃、网络分区或 SDK 撤销失败时，不要按超时强制删除 pin。先停控制器和读者，确认所有节点映射均已撤销，经平台核实后再清理失效 pin。分配或释放中断会留下 `pending.json`，阻止后续修改。用 status 查看操作号和对象名，保留现场。在 provider 上核实未发布段或未完成释放段，处理孤儿分配。命令 `python3 -B "$POOL" --state "$STATE" --bridge "$BRIDGE" reconcile --operation '<operation>'` 只确认已提交的发布或核对未引用段确实不存在，不主动释放，不移除已有 pin。无法确认时隔离现场，保留原件，关闭池。
+
+## 本地回归
+
+在仓库根目录、普通 Linux 用户下执行。构建完成后，UB_POOL_TEST_SERVER 会启用基于真实 POSIX 目录的同步测试。UBS_INCLUDE 可选，提供后会基于真实头文件编译 SDK 测试替身。
 
 ```bash
 export AENV_TEST_STATE_DIR="$(mktemp -d)"
 export AENV_TEST_DEPS_PATH="$AENV_TEST_STATE_DIR/deps"
 export AENV_HOME_PATH="$AENV_TEST_STATE_DIR/home"
 export AENV_RUNTIME_PATH="$AENV_TEST_STATE_DIR/run"
-python3 -B scripts/ub-pool/test_pool.py -v
-cargo test --locked -p overlaybd --features io-uring --lib ub_pool
-cargo test --locked -p agentenv --lib ub_pool
-```
-
-设置 `UBS_INCLUDE` 指向含 `ubs_mem.h` 的目录可额外编译 [SDK 测试替身](tests/sdk_double.cpp)，验证 C++ 桥接调用、权限切换、两个读进程及回收。仅此测试链接该替身。
-
-```bash
-UBS_INCLUDE="$PWD/../ubs-mem/src/app_lib/include" python3 -B scripts/ub-pool/test_pool.py -v
-```
-
-有 ublk 驱动、设备权限和仓库要求的 capability 时，可在隔离 Linux 测试机上创建三个短期块设备。沿用上面的环境变量。该测试只改写自己生成的临时层。仓库的能力包装脚本会通过 sudo 分配权限，再切回测试用户。
-
-```bash
+make build-server
 make build-ublk PROFILE=debug
+UB_POOL_TEST_SERVER="${CARGO_TARGET_DIR:-$PWD/target}/debug/server" \
+  UBS_INCLUDE="$PWD/../ubs-mem/src/app_lib/include" python3 -B scripts/ub-pool/test_pool.py -v
+cargo test --locked -p overlaybd --features io-uring --lib ub_pool
+cargo test --locked -p agentenv --lib --bin server -- ub_pool ub_catalog
+```
+
+具备 ublk 和权限的隔离 Linux 环境另执行以下命令。测试将临时原件替换为等长零字节，确保错误回源无法通过。[内核探针](tests/kernel_probe.py) 覆盖两代内存设备和三个可写根盘，仅验证块设备与私有映射，完整 Guest 恢复留给内网测试。
+
+```bash
 export AENV_UBLK_DAEMON_BINARY_PATH="${CARGO_TARGET_DIR:-$PWD/target}/debug/uvm-ublk-daemon"
 export CARGO_TARGET_HOST="$(cargo -vV | sed -n 's/^host: //p' | tr '[:lower:]-' '[:upper:]_')"
 env "CARGO_TARGET_${CARGO_TARGET_HOST}_RUNNER=$PWD/scripts/run-with-capabilities.sh" \
   cargo test --locked -p agentenv --lib -- --ignored --exact \
   snapshot::ub_pool_tests::ub_pool_kernel_devices --nocapture
 ```
-
-[贯通测试](../../src/snapshot/ub_pool_tests.rs) 先预置两种真实 OverlayBD 层，再把测试仓库的原件换成同长度的全零字节，确保误回源无法通过。内核用例通过 [设备探针](tests/kernel_probe.py) 核对两个私有映射和两个独立可写根盘。普通用例还覆盖错误角色、错误快照 ID、读服务退出、正确回源和双源故障。
-
-## 双节点 UB 验证
-
-**先决条件**　A、B 安装匹配的 UBS-Mem SDK、驱动和服务，使用同一受信任的服务账号及 UID。先跑 SDK 官方 CACHE 示例。两台机器以相同的绝对路径挂载 POSIX 快照仓库。另备一个可信共享状态目录，文件系统需要支持跨机 `flock` 和原子 rename。每台机器另备私有的本地目录，不能放在共享挂载上。所有父目录都要防止其他账号替换文件。
-
-使用无真实凭据的可重建模板，先通过 AgentENV 确认快照为 Distributed 且可正常恢复，测试完成前保留快照和仓库原件。预置命令只读对象文件，不查询 SQL、不持有 GC 租约、不判断租户权限。只有已经授权的管理员可以选择快照和操作状态目录。禁止把该目录、socket、共享段名或模板内存暴露给客户机和不受信任的用户。
-
-### 1. 构建并准备变量
-
-两台机器都从同一版源码构建 server 和 daemon。以下示例假定 SDK 头文件安装在 `$UBS_INCLUDE`，目标机加载器能找到 `libubsm_sdk.so`。将变量换成实验环境值，在所有相关终端使用同一组配置。默认仓库根是 `[backend.posix_fs].snapshot_store` 下的 `repository`。
-
-```bash
-make build-server
-make build-ublk PROFILE=debug
-UBS_INCLUDE=/opt/ubs-mem/include
-UBS_LIB=/opt/ubs-mem/lib64
-BRIDGE="$PWD/target/libaenv_ubs.so"
-c++ -std=c++17 -Wall -Wextra -Werror -shared -fPIC -I"$UBS_INCLUDE" \
-  scripts/ub-pool/ubs_bridge.cpp -L"$UBS_LIB" -lubsm_sdk -Wl,-z,defs -o "$BRIDGE"
-POOL=scripts/ub-pool/pool.py
-STATE=/mnt/shared/aenv-pool-lab
-NODE=/run/aenv/ub-pool
-REPO=/mnt/shared/snapshot-store/repository
-PROVIDER=node-a
-SNAPSHOT='<已确认的 Distributed 快照 UUID>'
-```
-
-桥接代码依据 UBS-Mem `8efca13` 头文件，使用 `ubsmem_shmem_allocate_with_provider`。实际 provider 主机名、导出粒度、远端映射权限和故障语义均需根据目标平台确认。池默认使用 UB，缺少 SDK 或 provider 会报错。只有显式 `--backend file` 才使用普通共享文件做流程模拟。
-
-### 2. A 发布一次，A、B 各启动一个读服务
-
-以下 4096 MiB 是实验上限示例。预算不足整次拒绝，可改为 `--role memory` 或 `--role rootfs` 单独验证。先在 A 执行发布。
-
-```bash
-python3 "$POOL" --state "$STATE" --bridge "$BRIDGE" publish \
-  --provider "$PROVIDER" --repository "$REPO" --snapshot "$SNAPSHOT" \
-  --role both --budget-mib 4096
-```
-
-在 A 和 B 分别执行以下命令，保留前台进程。待两端都输出相同的 `ready ub <generation>` 后继续。
-
-```bash
-python3 "$POOL" --state "$STATE" --bridge "$BRIDGE" serve --node "$NODE"
-```
-
-### 3. 先核对字节，再恢复 Sandbox
-
-在两端各开一个终端执行。该命令遍历本机 socket 的每个块并重新计算整个对象摘要，无法回源。比较节点名、快照 ID、代号、backend、申请时指定的 provider 和两类有效字节。再用平台侧的导出记录和 UB 链路计数确认实际放置和跨机访问。全量校验会预热数据，性能试验要另设冷启动窗口。
-
-```bash
-python3 "$POOL" --state "$STATE" verify --node "$NODE"
-```
-
-在两端的隔离测试配置中设置以下字段。也可以设置 `AENV_UBLK_OVERLAYBD_UB_POOL_DIR`，值与本机 `NODE` 一致。配置必须指向本地节点私有目录，权限为 0700，索引为 0600。使用新编译的两个程序以及现有的节点启动流程，确认 `AENV_CONFIG_PATH` 和 `AENV_UBLK_DAEMON_BINARY_PATH` 指向测试配置和新守护进程。
-
-```toml
-[ublk.overlaybd]
-ub_pool_dir = "/run/aenv/ub-pool"
-```
-
-- A、B 都从同一快照创建实例，读取模板文件和运行中进程的内存标记。检查 ublk daemon 指标 `overlaybd_ub_pool_bytes_total`，分别核对 `role=rootfs|memory` 与 `source=pool|origin` 的增量。`overlaybd_ub_pool_fallback_total` 记录匹配层的回源次数。未匹配、索引缺失、既有缓存命中均可能没有池计数，不能把启动成功当成命中。
-- 分别改写同一路径和内存标记，执行两轮本机暂停恢复，确认互不污染。再以 A 的新 Distributed 快照在 B 创建实例，核对新旧内容。首版索引只匹配一个快照，新 UUID 在另行预置前走原路径。
-- 在原件可用时停止 B 的读服务，触发未命中本机缓存的读取，核对返回值和回源计数。读服务故障只应影响池访问。若发现错误内容、权限越界或串写，立即停止测试，按下节回退。
-
-### 4. 回退和回收
-
-先停止新请求并排空测试实例，移除配置及环境变量，重启两个节点的测试进程和 daemon，使旧 ImageService 退出。对所有读服务发 SIGTERM，确认各自正常退出。只在所有节点的映射都已释放后，由发布端使用原发布回执中的代号执行回收。
-
-```bash
-GENERATION='<发布时记录的 32 位十六进制代号>'
-python3 "$POOL" --state "$STATE" --bridge "$BRIDGE" destroy --drained-generation "$GENERATION"
-```
-
-状态目录锁阻止正常读者存活期间回收。网络分区、进程异常退出或映射撤销失败时，锁状态无法单独证明安全。隔离旧段并在平台侧确认没有残留映射，再考虑释放。发布进程异常中断时依据其打印的段名核查未发布分配。仓库 GC 不负责清理共享段，删除模板前要先完成本轮回收。
-
-## 范围
-
-当前版本按 64 KiB 取数，每块新建本地连接，单个读服务串行处理。预留额度、时限与并行数均是实验参数。未实现多租户自动授权、后台选层、动态换代、物理页去重、URMA 和热页迁移。确认两端功能后，再按原生、仅根盘、仅内存和两者同时启用的四组对照量化这些开销。

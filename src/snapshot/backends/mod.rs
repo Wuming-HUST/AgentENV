@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 
 use super::artifact_cache::LocalArtifactCache;
 use super::resolver::RepositoryRuntimeResolver;
-use super::SnapshotRuntimeResolver;
+use super::{SnapshotCatalog, SnapshotId, SnapshotRuntimeResolver};
 use crate::cfg::{
     AppConfig, ConfigManager, OssBackendConfig, SnapshotImageStoragePolicy,
     SnapshotPublishCompressionConfig, SnapshotRepositoryBackendKind,
@@ -62,13 +62,7 @@ pub(super) fn build_snapshot_backend_from_config(
     let overlaybd_layers = local_image_services_from_app_config(config).overlaybd_layers;
     match config.snapshot.repository_backend {
         SnapshotRepositoryBackendKind::PosixFs => {
-            let root = config
-                .backend
-                .posix_fs
-                .as_ref()
-                .context("backend.posix_fs config is required when repository_backend = posix_fs")?
-                .snapshot_store
-                .join("repository");
+            let root = posix_repository_root(config)?;
             let cache = LocalArtifactCache::new(shared_cache_root.clone(), None)?;
             Ok(PosixFsBackend::from_parts(
                 PosixFsBackendConfig {
@@ -107,6 +101,36 @@ pub(super) fn build_snapshot_backend_from_config(
             .into_parts())
         }
     }
+}
+
+fn posix_repository_root(config: &AppConfig) -> Result<PathBuf> {
+    Ok(config
+        .backend
+        .posix_fs
+        .as_ref()
+        .context("backend.posix_fs config is required when repository_backend = posix_fs")?
+        .snapshot_store
+        .join("repository"))
+}
+
+/// Reads the active, committed IDs for the optional UB pool controller.
+pub async fn list_posix_ub_pool_snapshots(
+    config: &AppConfig,
+) -> Result<(PathBuf, Vec<SnapshotId>)> {
+    anyhow::ensure!(
+        config.snapshot.repository_backend == SnapshotRepositoryBackendKind::PosixFs,
+        "UB pool requires a POSIX snapshot repository"
+    );
+    let root = posix_repository_root(config)?.canonicalize()?;
+    let repository = PosixFsRepository::new(root.clone());
+    let snapshots = repository
+        .list(Default::default())
+        .await?
+        .into_iter()
+        .filter(|record| record.committed.is_some())
+        .map(|record| record.id)
+        .collect();
+    Ok((root, snapshots))
 }
 
 fn shared_runtime_cache_root() -> PathBuf {
