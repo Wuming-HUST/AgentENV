@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::{stream, StreamExt, TryStreamExt};
+use overlaybd::config::{SnapshotOrigin, SnapshotRole};
 use tracing::debug;
 
 use super::artifact_cache::{CacheArtifactLease, CacheHandle, LocalArtifactCache};
@@ -19,7 +20,7 @@ use super::runtime_support::{
 };
 use super::{
     CommittedAttachedDrive, CommittedSnapshot, OverlaybdLayerRef, ResolvedAttachedDrive,
-    RunnableSnapshot, RuntimeArtifactLease, SnapshotId, SnapshotRecord,
+    RunnableSnapshot, RuntimeArtifactLease, SnapshotId, SnapshotRecord, SNAPSHOT_ARTIFACT_LAYOUT,
 };
 use crate::image::cache::OverlaybdLayerStore;
 use crate::p2p::P2pTransport;
@@ -58,6 +59,7 @@ pub trait SnapshotRuntimeResolver: Send + Sync {
 
 /// Resolves committed snapshots stored in one repository.
 pub(crate) struct RepositoryRuntimeResolver {
+    ub_pool_enabled: bool,
     repository: Arc<dyn Repository>,
     cache: Arc<LocalArtifactCache>,
     image_materializer: RuntimeImageMaterializer,
@@ -75,6 +77,7 @@ impl RepositoryRuntimeResolver {
         p2p_transport: Option<Arc<dyn P2pTransport>>,
     ) -> Self {
         Self {
+            ub_pool_enabled: false,
             repository,
             cache,
             image_materializer: RuntimeImageMaterializer::new(runtime_root, store),
@@ -82,6 +85,11 @@ impl RepositoryRuntimeResolver {
             #[cfg(test)]
             test_consume_enabled: None,
         }
+    }
+
+    pub(super) fn with_ub_pool_enabled(mut self, enabled: bool) -> Self {
+        self.ub_pool_enabled = enabled;
+        self
     }
 
     #[cfg(test)]
@@ -115,9 +123,9 @@ impl SnapshotRuntimeResolver for RepositoryRuntimeResolver {
         let mem_image_config_path = self
             .materialize_and_pin(
                 &memory_layers,
-                &self.image_materializer.memory_image_config_path(id),
+                id,
+                "memory/image.json",
                 &format!("memory for snapshot '{id}'"),
-                &runtime_image_cache_key(id, "memory/image.json"),
                 LayerRole::Memory,
                 &mut handles,
             )
@@ -125,9 +133,9 @@ impl SnapshotRuntimeResolver for RepositoryRuntimeResolver {
         let rootfs_image_config_path = self
             .materialize_and_pin(
                 &committed.rootfs_layers,
-                &self.image_materializer.rootfs_image_config_path(id),
+                id,
+                SNAPSHOT_ARTIFACT_LAYOUT.rootfs_image_config,
                 &format!("rootfs for snapshot '{id}'"),
-                &runtime_image_cache_key(id, "rootfs/image.json"),
                 LayerRole::Rootfs,
                 &mut handles,
             )
@@ -301,11 +309,13 @@ impl RepositoryRuntimeResolver {
             let image_config_path = self
                 .materialize_and_pin(
                     layers,
-                    &self
-                        .image_materializer
-                        .drive_image_config_path(id, drive_id),
+                    id,
+                    &format!(
+                        "{}/{drive_id}/{}",
+                        SNAPSHOT_ARTIFACT_LAYOUT.drives_dir,
+                        SNAPSHOT_ARTIFACT_LAYOUT.overlaybd_image_config_file
+                    ),
                     &format!("attached drive '{drive_id}' for snapshot '{id}'"),
-                    &runtime_image_cache_key(id, &format!("drives/{drive_id}/image.json")),
                     LayerRole::AttachedDrive,
                     handles,
                 )
@@ -331,9 +341,9 @@ impl RepositoryRuntimeResolver {
     async fn materialize_and_pin(
         &self,
         layers: &[OverlaybdLayerRef],
-        destination: &Path,
+        id: &SnapshotId,
+        relative_path: &str,
         label: &str,
-        cache_key: &str,
         role: LayerRole,
         handles: &mut Vec<CacheHandle>,
     ) -> RepositoryResult<PathBuf> {
@@ -344,11 +354,32 @@ impl RepositoryRuntimeResolver {
                 reason: format!("{label} has no layers"),
             });
         }
+        let pool_role = match (self.ub_pool_enabled, role) {
+            (true, LayerRole::Rootfs) => Some(SnapshotRole::Rootfs),
+            (true, LayerRole::Memory) => Some(SnapshotRole::Memory),
+            _ => None,
+        };
+        // Keep pre-existing runtime configs intact when the UB pool is enabled.
+        let relative_path = if pool_role.is_some() {
+            format!("ub-pool-v1/{relative_path}")
+        } else {
+            relative_path.to_owned()
+        };
+        let destination = self
+            .image_materializer
+            .snapshot_dir(id)
+            .join(&relative_path);
+        let cache_key = runtime_image_cache_key(id, &relative_path);
+        let snapshot_origin = pool_role.map(|role| SnapshotOrigin {
+            snapshot: id.to_string(),
+            role,
+        });
+        let snapshot_origin = snapshot_origin.as_ref();
         let handle = self
             .cache
-            .ensure_cached_at(cache_key, destination.to_path_buf(), |dest| async move {
+            .ensure_cached_at(&cache_key, destination, |dest| async move {
                 let path = self
-                    .materialize_image_config(layers, &dest, label, role)
+                    .materialize_image_config(layers, &dest, label, role, snapshot_origin)
                     .await
                     .map_err(anyhow::Error::new)?;
                 tokio::fs::metadata(&path)
@@ -375,6 +406,7 @@ impl RepositoryRuntimeResolver {
         destination: &Path,
         label: &str,
         role: LayerRole,
+        snapshot_origin: Option<&SnapshotOrigin>,
     ) -> RepositoryResult<PathBuf> {
         let managed_layers = layers
             .iter()
@@ -399,7 +431,17 @@ impl RepositoryRuntimeResolver {
                 label,
                 managed_repo_blob_url.as_deref(),
                 None,
-                |_, layer| async move { managed_layer_config(self.repository.as_ref(), layer, role) },
+                |_, layer| {
+                    let snapshot_origin = snapshot_origin.cloned();
+                    async move {
+                        let mut lower =
+                            managed_layer_config(self.repository.as_ref(), layer, role)?;
+                        if !lower.file.is_empty() {
+                            lower.snapshot_origin = snapshot_origin;
+                        }
+                        Ok(lower)
+                    }
+                },
             )
             .await
     }

@@ -47,6 +47,7 @@ enum RemoteOpenMode {
 }
 
 struct ImageServiceInner {
+    ub_pool: Option<crate::backend::ub_pool::Pool>,
     config_path: PathBuf,
     global_config: GlobalConfig,
     p2p_publish_url: Option<String>,
@@ -145,6 +146,8 @@ impl ImageService {
 
         Ok(Self {
             inner: Arc::new(ImageServiceInner {
+                ub_pool: crate::backend::ub_pool::Pool::load(global_config.ub_pool_dir.as_deref())
+                    .await,
                 config_path,
                 global_config,
                 p2p_publish_url,
@@ -263,6 +266,10 @@ impl ImageService {
                     .context("remote runtime init task failed to join")?
             })
             .await
+    }
+
+    pub(crate) fn ub_pool(&self) -> Option<&crate::backend::ub_pool::Pool> {
+        self.inner.ub_pool.as_ref()
     }
 
     pub fn global_config(&self) -> &GlobalConfig {

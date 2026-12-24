@@ -135,7 +135,7 @@ fn test_backend(root: &Path) -> PosixFsBackend {
     };
     let cache =
         LocalArtifactCache::new(root.join("runtime-cache"), None).expect("local artifact cache");
-    PosixFsBackend::from_parts(config, test_overlaybd_layer_store(), cache)
+    PosixFsBackend::from_parts(config, test_overlaybd_layer_store(), cache, false)
 }
 
 fn test_resolver(

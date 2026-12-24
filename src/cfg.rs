@@ -566,6 +566,9 @@ pub struct UblkOverlaybdTomlConfig {
     /// generated overlaybd global configs. Default: `4`.
     #[config(default = 4u64)]
     pub remote_io_workers: u64,
+    /// Node-private index and read socket for the experimental POSIX snapshot pool.
+    #[config(env = "AENV_UBLK_OVERLAYBD_UB_POOL_DIR")]
+    pub ub_pool_dir: Option<PathBuf>,
     /// Enable overlaybd layer-level background download. Default: `false`.
     #[config(default = false)]
     pub download_enable: bool,
@@ -1114,6 +1117,13 @@ impl AppConfig {
             bail!("invalid ublk.overlaybd config: resize_timeout_secs must be > 0");
         }
         self.validate_memory_snapshot_options()?;
+        if let Some(dir) = &self.ublk.overlaybd.ub_pool_dir {
+            if !dir.is_absolute()
+                || self.snapshot.repository_backend != SnapshotRepositoryBackendKind::PosixFs
+            {
+                bail!("ublk.overlaybd.ub_pool_dir requires an absolute path and a POSIX snapshot repository");
+            }
+        }
         if self.ublk.overlaybd.remote_io_workers == 0 {
             bail!("invalid ublk.overlaybd config: remote_io_workers must be > 0");
         }
@@ -1995,6 +2005,26 @@ mod tests {
         config.volume.max_volume_count = MAX_VOLUME_MOUNTS + 1;
         let error = config.validate().unwrap_err();
         assert!(error.to_string().contains("volume.max_volume_count"));
+    }
+
+    #[test]
+    fn ub_pool_requires_absolute_directory_and_posix() {
+        let mut config = AppConfig::default();
+        assert!(config.ublk.overlaybd.ub_pool_dir.is_none());
+        config.ublk.overlaybd.ub_pool_dir = Some("relative".into());
+        assert!(config
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("ub_pool_dir"));
+        config.ublk.overlaybd.ub_pool_dir = Some("/tmp/test-reader".into());
+        config.validate().unwrap();
+        config.snapshot.repository_backend = SnapshotRepositoryBackendKind::Oss;
+        assert!(config
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("ub_pool_dir"));
     }
 
     #[test]

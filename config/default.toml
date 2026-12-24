@@ -347,6 +347,8 @@ allow_shrink = false
 # Cold-start resize timeout in seconds; must be positive (120 = 2 minutes).
 resize_timeout_secs = 120
 remote_io_workers = 4
+# Experimental POSIX snapshot pool. Start the local reader before the daemon.
+# ub_pool_dir = "/run/aenv/ub-pool"
 # Enable layer-level background download for remote rootfs layers.
 download_enable = false
 # P2P descriptor lookup timeout in milliseconds; timeout is a cacheable miss.

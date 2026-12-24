@@ -54,7 +54,7 @@ fn builder_snapshot_config(config: &AppConfig) -> AppConfig {
     config
 }
 
-fn build_snapshot_backend_from_config(
+pub(super) fn build_snapshot_backend_from_config(
     config: &AppConfig,
     p2p_transport: Option<Arc<dyn P2pTransport>>,
 ) -> Result<(Arc<dyn Repository>, Arc<dyn SnapshotRuntimeResolver>)> {
@@ -78,6 +78,7 @@ fn build_snapshot_backend_from_config(
                 },
                 overlaybd_layers,
                 cache,
+                config.ublk.overlaybd.ub_pool_dir.is_some(),
             )
             .into_parts())
         }
@@ -146,6 +147,7 @@ impl PosixFsBackend {
             config,
             local_image_services_from_global_config().overlaybd_layers,
             cache,
+            false,
         ))
     }
 
@@ -159,6 +161,7 @@ impl PosixFsBackend {
         config: PosixFsBackendConfig,
         store: Arc<dyn OverlaybdLayerStore>,
         cache: Arc<LocalArtifactCache>,
+        ub_pool_enabled: bool,
     ) -> Self {
         let PosixFsBackendConfig {
             root,
@@ -169,14 +172,16 @@ impl PosixFsBackend {
         let runtime_cache_root = runtime_cache_root.unwrap_or_else(|| cache_root.join("runtime"));
         let repository: Arc<dyn Repository> = Arc::new(PosixFsRepository::new(root));
         // Files are read in place, so the resolver never fetches from peers.
-        let runtime_resolver: Arc<dyn SnapshotRuntimeResolver> =
-            Arc::new(RepositoryRuntimeResolver::new(
+        let runtime_resolver: Arc<dyn SnapshotRuntimeResolver> = Arc::new(
+            RepositoryRuntimeResolver::new(
                 Arc::clone(&repository),
                 cache,
                 runtime_cache_root,
                 store,
                 None,
-            ));
+            )
+            .with_ub_pool_enabled(ub_pool_enabled),
+        );
 
         Self {
             repository,

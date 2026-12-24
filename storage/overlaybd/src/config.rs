@@ -6,9 +6,25 @@ pub const MAX_LAYER_CNT: usize = 256;
 const DEFAULT_LOG_SIZE_MB: u32 = 10;
 const DEFAULT_LOG_ROTATE_NUM: i32 = 3;
 
+/// Runtime hint only. The host's private index decides membership.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SnapshotOrigin {
+    pub snapshot: String,
+    pub role: SnapshotRole,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SnapshotRole {
+    Rootfs,
+    Memory,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct LayerConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_origin: Option<SnapshotOrigin>,
     pub gzip_index: String,
     pub file: String,
     pub target_file: String,
@@ -385,6 +401,9 @@ pub struct GlobalConfig {
     /// creates a dedicated runtime with that many worker threads.
     pub remote_io_workers: usize,
 
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ub_pool_dir: Option<PathBuf>,
+
     /// Open writable OverlayBD `upper.data` files with `O_DIRECT` (paired with
     /// chunked preallocation on hybrid uppers) to bypass host page-cache
     /// writeback stalls and io_uring worker-thread offload.
@@ -424,6 +443,7 @@ impl Default for GlobalConfig {
 
             nr_io_rings: 4,
             remote_io_workers: 0,
+            ub_pool_dir: None,
             upper_direct_io: false,
             decompress_workers: 0,
         }
@@ -1243,6 +1263,7 @@ mod tests {
         let mut cfg = ImageConfig {
             repo_blob_url: String::new(),
             lowers: vec![LayerConfig {
+                snapshot_origin: None,
                 gzip_index: "../gzip/base.index".to_string(),
                 file: "../rootfs/base.commit".to_string(),
                 target_file: "./target.commit".to_string(),

@@ -587,7 +587,7 @@ impl ImageFile {
     ) -> Result<OpenedLowerLayer> {
         let local_path = Self::open_localfile_path(&layer).await?;
         let mut opened = if let Some(local_path) = local_path {
-            match Self::open_ro_file(&local_path, image_service).await {
+            match Self::open_ro_file(&local_path, image_service, &layer).await {
                 Ok(file) => OpenedLowerLayer {
                     file,
                     download: None,
@@ -681,6 +681,7 @@ impl ImageFile {
     async fn open_ro_file(
         path: &Path,
         image_service: &ImageService,
+        layer: &LayerConfig,
     ) -> Result<Arc<dyn VirtualFile>> {
         let path_display = path.to_string_lossy().into_owned();
         let direct_io = image_service.io_engine() == IO_ENGINE_LIBAIO;
@@ -691,6 +692,10 @@ impl ImageFile {
                 .direct_io(direct_io)
                 .open(path)?,
         );
+        let file = match image_service.ub_pool() {
+            Some(pool) => pool.wrap(layer, path, file).await,
+            None => file,
+        };
         let tar_file = new_tar_file_adaptor(file).await?;
         let switch = new_switch_file(tar_file, true, Some(path_display.as_str())).await?;
         Ok(switch)

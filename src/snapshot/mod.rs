@@ -13,6 +13,8 @@ pub(crate) mod runtime_support;
 pub(crate) mod startup_pack;
 pub(crate) mod store;
 mod types;
+#[cfg(test)]
+mod ub_pool_tests;
 
 pub use catalog::{SnapshotCatalog, SnapshotListFilter};
 pub use manager::SnapshotManager;

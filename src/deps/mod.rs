@@ -820,6 +820,14 @@ fn write_generated_overlaybd_global_config(
         "decompressWorkers": app_config.ublk.overlaybd.decompress_workers,
     });
 
+    if let Some(dir) = &app_config.ublk.overlaybd.ub_pool_dir {
+        if path == app_config.ublk.overlaybd.global_config_path
+            || path == app_config.memory_snapshot.overlaybd_global_config_path
+        {
+            config["ubPoolDir"] = serde_json::json!(dir);
+        }
+    }
+
     if app_config.snapshot.repository_backend == SnapshotRepositoryBackendKind::Oss {
         let oss_config = app_config
             .backend

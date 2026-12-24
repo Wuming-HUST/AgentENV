@@ -7,9 +7,7 @@ use overlaybd::config::{DownloadConfig, ImageConfig, LayerConfig};
 use crate::image::cache::{OverlaybdLayerLocation, OverlaybdLayerStore};
 use crate::repository::{RepositoryError, RepositoryResult};
 use crate::snapshot::SandboxSnapshotManifest;
-use crate::snapshot::{
-    ManagedLayer, OverlaybdLayerRef, ResolvedAttachedDrive, SnapshotId, SNAPSHOT_ARTIFACT_LAYOUT,
-};
+use crate::snapshot::{ManagedLayer, OverlaybdLayerRef, ResolvedAttachedDrive, SnapshotId};
 
 struct MaterializedLower {
     config: LayerConfig,
@@ -34,29 +32,6 @@ impl RuntimeImageMaterializer {
 
     pub(crate) fn snapshot_dir(&self, snapshot_id: &SnapshotId) -> PathBuf {
         self.runtime_root.join(snapshot_id.to_string())
-    }
-
-    pub(crate) fn rootfs_image_config_path(&self, snapshot_id: &SnapshotId) -> PathBuf {
-        self.snapshot_dir(snapshot_id)
-            .join(SNAPSHOT_ARTIFACT_LAYOUT.rootfs_dir)
-            .join(SNAPSHOT_ARTIFACT_LAYOUT.overlaybd_image_config_file)
-    }
-
-    pub(crate) fn memory_image_config_path(&self, snapshot_id: &SnapshotId) -> PathBuf {
-        self.snapshot_dir(snapshot_id)
-            .join("memory")
-            .join(SNAPSHOT_ARTIFACT_LAYOUT.overlaybd_image_config_file)
-    }
-
-    pub(crate) fn drive_image_config_path(
-        &self,
-        snapshot_id: &SnapshotId,
-        drive_id: &str,
-    ) -> PathBuf {
-        self.snapshot_dir(snapshot_id)
-            .join(SNAPSHOT_ARTIFACT_LAYOUT.drives_dir)
-            .join(drive_id)
-            .join(SNAPSHOT_ARTIFACT_LAYOUT.overlaybd_image_config_file)
     }
 
     pub(crate) async fn materialize_image_config<F, Fut>(
